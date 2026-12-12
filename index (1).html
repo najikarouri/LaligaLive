@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>الملعب | الدوري الإسباني</title>
+<link href="https://fonts.googleapis.com/css2?family=Reem+Kufi:wght@500;700&family=Readex+Pro:wght@300;500;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0d2b24;--panel:#143a31;--line:#2b5a4c;--text:#f2f7ee;--muted:#a9c4b8;--accent:#ffd23f}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:300 16px/1.7 "Readex Pro",sans-serif;max-width:900px;margin:auto;padding:16px}
+h1,h2,.teams{font-family:"Reem Kufi",sans-serif}
+h1{font-size:3rem}
+nav{display:flex;gap:8px;overflow-x:auto;padding:10px 0}
+button,select,a.btn{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:5px 12px;cursor:pointer;text-decoration:none;white-space:nowrap}
+button.active,a.btn:hover{background:var(--accent);color:#10231d;font-weight:700}
+:focus-visible{outline:3px solid var(--accent)}
+.card{background:var(--panel);border-radius:12px;padding:14px;margin-bottom:10px}
+.card.fav{border:2px solid var(--accent)}
+.teams{font-size:1.25rem}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.muted{color:var(--muted)}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+td,th{padding:6px;border-bottom:1px solid var(--line);text-align:center}
+</style>
+</head>
+<body>
+<h1>الملعب</h1>
+<label>فريقك المفضل <select id="fav"><option value="">بدون</option></select></label>
+<nav id="tabs"></nav>
+<nav id="days"></nav>
+<main id="view" aria-live="polite">جارٍ التحميل...</main>
+<p class="muted">البيانات من football-data.org. المشاهدة عبر الناقل الرسمي فقط.</p>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const load = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
+const save = (k,v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+const name = t => esc(t.shortName || t.name || "لم يتحدد");
+let tab = "matches", day = 0, matches = [], results = [], table = [];
+let fav = load("fav") || "", reminders = load("rem") || [];
+const timers = {};
+
+const dateFor = n => { const d = new Date(); d.setDate(d.getDate()+n); return d; };
+const isFav = m => [String(m.homeTeam.id), String(m.awayTeam.id)].includes(fav);
+
+async function get(url){
+  const r = await fetch(url);
+  if(!r.ok) throw new Error(r.status);
+  return r.json();
+}
+async function refresh(){
+  try{
+    const [m,r,s] = await Promise.all(["matches","results","standings"].map(x => get("/api/"+x)));
+    matches = m.matches; results = r.matches;
+    table = s.standings.find(x => x.type === "TOTAL").table;
+    $("fav").innerHTML = '<option value="">بدون</option>' + table.map(x => `<option value="${x.team.id}">${name(x.team)}</option>`).join("");
+    $("fav").value = fav;
+    matches.forEach(schedule);
+    render();
+  }catch(e){
+    if(!matches.length) $("view").textContent = "تعذر جلب البيانات. شغّل server.js وتأكد من مفتاح FD_KEY.";
+  }
+}
+
+/* تنبيه قبل المباراة بـ 10 دقائق (والصفحة مفتوحة) */
+function schedule(m){
+  clearTimeout(timers[m.id]);
+  const wait = new Date(m.utcDate) - Date.now() - 600000;
+  if(reminders.includes(m.id) && wait > 0 && window.Notification)
+    timers[m.id] = setTimeout(() => {
+      if(Notification.permission === "granted")
+        new Notification("المباراة بعد 10 دقائق", {body: `${m.homeTeam.name} × ${m.awayTeam.name}`});
+    }, wait);
+}
+async function toggle(id){
+  if(!window.Notification || await Notification.requestPermission() !== "granted")
+    return alert("المتصفح لم يسمح بالتنبيهات");
+  reminders = reminders.includes(id) ? reminders.filter(x => x !== id) : [...reminders,id];
+  save("rem", reminders); schedule(matches.find(m => m.id === id)); render();
+}
+
+/* Poisson مع shrinkage: كل فريق يأخذ K مباريات افتراضية بمتوسط الدوري */
+function predict(m){
+  const n = results.length;
+  if(!n) return null;
+  const sum = (a,f) => a.reduce((s,x) => s + f(x), 0);
+  const H = x => x.score.fullTime.home, A = x => x.score.fullTime.away;
+  const avgH = sum(results,H)/n, avgA = sum(results,A)/n, K = 3;
+  const rate = (side, id, f, avg) => {
+    const g = results.filter(x => x[side].id === id);
+    return (sum(g,f) + K*avg) / ((g.length + K) * avg);
+  };
+  const h = m.homeTeam.id, a = m.awayTeam.id;
+  const lh = avgH * rate("homeTeam",h,H,avgH) * rate("awayTeam",a,H,avgH);
+  const la = avgA * rate("awayTeam",a,A,avgA) * rate("homeTeam",h,A,avgA);
+  const pois = l => { const p = [Math.exp(-l)]; for(let k=1;k<=10;k++) p[k] = p[k-1]*l/k; return p; };
+  const ph = pois(lh), pa = pois(la);
+  let w=0, d=0, l=0, best=[0,0,0];
+  ph.forEach((x,i) => pa.forEach((y,j) => {
+    const p = x*y;
+    if(i>j) w+=p; else if(i===j) d+=p; else l+=p;
+    if(p > best[0]) best = [p,i,j];
+  }));
+  const t = w+d+l, pc = v => Math.round(v/t*100) + "%";
+  return `فوز ${name(m.homeTeam)} ${pc(w)}، تعادل ${pc(d)}، فوز ${name(m.awayTeam)} ${pc(l)}<br>xG: ${lh.toFixed(2)} مقابل ${la.toFixed(2)}، النتيجة الأرجح ${name(m.homeTeam)} ${best[1]}، ${name(m.awayTeam)} ${best[2]}`;
+}
+
+function card(m){
+  const s = m.score.fullTime;
+  const live = ["IN_PLAY","PAUSED"].includes(m.status), done = m.status === "FINISHED";
+  const time = new Date(m.utcDate).toLocaleTimeString("ar-EG",{hour:"numeric",minute:"2-digit"});
+  const status = {FINISHED:"انتهت",IN_PLAY:"● مباشر",PAUSED:"استراحة",POSTPONED:"مؤجلة",CANCELLED:"ملغاة",SUSPENDED:"متوقفة"}[m.status] || time;
+  const score = live || done ? `<div>${name(m.homeTeam)}: ${s.home ?? "-"}، ${name(m.awayTeam)}: ${s.away ?? "-"}</div>` : "";
+  const p = !done && predict(m);
+  const upcoming = new Date(m.utcDate) > Date.now();
+  return `<div class="card ${isFav(m)?"fav":""}">
+    <div class="teams">${name(m.homeTeam)} × ${name(m.awayTeam)}</div>
+    <div class="muted">${status}</div>${score}
+    ${p ? `<details><summary>التوقع الإحصائي</summary>${p}</details>` : ""}
+    <div class="row">
+      <a class="btn" href="https://www.tod.tv" target="_blank" rel="noopener">شاهد على TOD</a>
+      <a class="btn" href="https://www.espn.com/watch/" target="_blank" rel="noopener">ESPN (حسب بلدك)</a>
+      ${upcoming ? `<button onclick="toggle(${m.id})">${reminders.includes(m.id)?"إلغاء التنبيه":"نبّهني"}</button>` : ""}
+    </div></div>`;
+}
+
+function render(){
+  $("tabs").innerHTML = [["matches","المباريات"],["table","الترتيب"]].map(([k,t]) =>
+    `<button class="${tab===k?"active":""}" onclick="tab='${k}';render()">${t}</button>`).join("");
+  $("days").hidden = tab !== "matches";
+  $("days").style.display = tab === "matches" ? "" : "none";
+  $("days").innerHTML = [-1,0,1,2,3,4,5,6,7].map(n => {
+    const label = {"-1":"أمس",0:"اليوم",1:"غداً"}[n] || dateFor(n).toLocaleDateString("ar-EG",{weekday:"long",day:"numeric"});
+    return `<button class="${day===n?"active":""}" onclick="day=${n};render()">${label}</button>`;
+  }).join("");
+  if(tab === "table"){
+    $("view").innerHTML = `<div class="scroll"><table><tr><th>#</th><th>الفريق</th><th>لعب</th><th>فارق</th><th>نقاط</th></tr>${table.map(x =>
+      `<tr><td>${x.position}</td><td>${name(x.team)}</td><td>${x.playedGames}</td><td dir="ltr">${x.goalDifference}</td><td>${x.points}</td></tr>`).join("")}</table></div>`;
+    return;
+  }
+  const want = dateFor(day).toDateString();
+  const list = matches.filter(m => new Date(m.utcDate).toDateString() === want).sort((a,b) => isFav(b) - isFav(a));
+  $("view").innerHTML = list.map(card).join("") || '<p class="muted">لا توجد مباريات في هذا اليوم.</p>';
+}
+$("fav").onchange = e => { fav = e.target.value; save("fav",fav); render(); };
+refresh();
+setInterval(refresh, 60000);
+</script>
+</body>
+</html>
